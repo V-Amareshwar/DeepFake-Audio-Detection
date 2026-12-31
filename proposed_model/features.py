@@ -22,10 +22,11 @@ class DualAcousticFrontend(nn.Module):
     Converts 16 kHz mono waveforms [B, L] into multi-channel acoustic maps [B, C, T].
 
     Supported feature_mode options (for ablation studies):
-    - "mel":        64 Log-Mel bands only (C = 64)
-    - "lfcc":       64 Linear-Filterbank cepstral/log-energy bands only (C = 64)
-    - "dual":       64 Log-Mel + 64 Log-Linear bands (C = 128)
-    - "dual_delta": 64 Log-Mel + 64 Log-Linear + 64 Delta-Mel (C = 192) [Proposed Default]
+    - "mel":            64 Log-Mel bands only (C = 64)
+    - "lfcc":           64 Linear-Filterbank cepstral/log-energy bands only (C = 64)
+    - "dual":           64 Log-Mel + 64 Log-Linear bands (C = 128)
+    - "dual_delta":     64 Log-Mel + 64 Log-Linear + 64 Delta-Mel (C = 192)
+    - "dual_delta_all": 64 Log-Mel + 64 Log-Linear + 64 Delta-Mel + 64 Delta-Lin (C = 256) [v2 Default]
     """
 
     def __init__(
@@ -78,6 +79,8 @@ class DualAcousticFrontend(nn.Module):
             return self.n_bands * 2
         if self.feature_mode == "dual_delta":
             return self.n_bands * 3
+        if self.feature_mode == "dual_delta_all":
+            return self.n_bands * 4
         raise ValueError(f"Unsupported feature_mode: {self.feature_mode}")
 
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:
@@ -118,5 +121,10 @@ class DualAcousticFrontend(nn.Module):
         if self.feature_mode == "dual_delta":
             delta_mel = compute_delta(log_mel, win_length=5)
             return torch.cat([log_mel, log_lin, delta_mel], dim=1)
+
+        if self.feature_mode == "dual_delta_all":
+            delta_mel = compute_delta(log_mel, win_length=5)
+            delta_lin = compute_delta(log_lin, win_length=5)
+            return torch.cat([log_mel, log_lin, delta_mel, delta_lin], dim=1)
 
         raise ValueError(f"Unsupported feature_mode: {self.feature_mode}")

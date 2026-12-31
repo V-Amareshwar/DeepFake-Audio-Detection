@@ -25,17 +25,26 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 
 
+_RESAMPLER_CACHE: Dict[Tuple[int, int], torchaudio.transforms.Resample] = {}
+
+
+def _get_resampler(src_sr: int, dst_sr: int) -> torchaudio.transforms.Resample:
+    key = (src_sr, dst_sr)
+    if key not in _RESAMPLER_CACHE:
+        _RESAMPLER_CACHE[key] = torchaudio.transforms.Resample(src_sr, dst_sr)
+    return _RESAMPLER_CACHE[key]
+
+
 def trim_and_compact_speech(
     waveform: torch.Tensor,
     target_sr: int = 16000,
-    max_pause_frames: int = 4,
-    keep_pause_frames: int = 2,
+    keep_edge_frames: int = 2,
     sil_ratio: float = 0.03,
 ) -> torch.Tensor:
     """
-    Trim dead leading/trailing digital silence and collapse overly long internal pauses
-    (> max_pause_frames * 20 ms) down to keep_pause_frames * 20 ms, preserving natural
-    phoneme boundaries while eliminating the 'silence/zero-padding = fake' shortcut.
+    Fast vectorized speech compaction using 20 ms frames:
+    keeps all active frames plus `keep_edge_frames` (40 ms) on word boundaries
+    so micro-pauses stay natural while multi-second dead pauses are stripped.
     """
     frame_sz = int(0.02 * target_sr)  # 320 samples (20 ms) at 16 kHz
     if len(waveform) < frame_sz * 6:
@@ -48,31 +57,13 @@ def trim_and_compact_speech(
     if peak_rms <= 1e-7:
         return waveform
 
-    thresh = peak_rms * sil_ratio
-    active_idx = torch.where(frame_rms >= thresh)[0]
-    if len(active_idx) == 0:
+    active = (frame_rms >= (peak_rms * sil_ratio)).float().view(1, 1, n_frames)
+    k = keep_edge_frames * 2 + 1
+    keep_mask = torch.nn.functional.max_pool1d(active, kernel_size=k, stride=1, padding=keep_edge_frames).view(n_frames) > 0.5
+    if not bool(keep_mask.any()):
         return waveform
 
-    first_f = max(0, int(active_idx[0].item()) - 2)
-    last_f = min(n_frames - 1, int(active_idx[-1].item()) + 2)
-
-    kept_chunks = []
-    sil_run = 0
-    for fi in range(first_f, last_f + 1):
-        is_active = bool(frame_rms[fi].item() >= thresh)
-        if is_active:
-            sil_run = 0
-            kept_chunks.append(frames[fi])
-        else:
-            sil_run += 1
-            if sil_run <= keep_pause_frames or (sil_run <= max_pause_frames and fi > first_f and fi < last_f):
-                kept_chunks.append(frames[fi])
-
-    tail_start = (last_f + 1) * frame_sz
-    tail = waveform[tail_start : min(len(waveform), tail_start + int(0.04 * target_sr))]
-    compacted = torch.cat(kept_chunks, dim=0) if kept_chunks else waveform
-    if len(tail) > 0 and last_f == n_frames - 1:
-        compacted = torch.cat([compacted, tail], dim=0)
+    compacted = frames[keep_mask].reshape(-1)
     return compacted if len(compacted) >= int(0.35 * target_sr) else waveform
 
 
@@ -118,7 +109,7 @@ def load_waveform_16k(
     if waveform.dim() == 2:
         waveform = waveform.mean(dim=0)
     if sr != target_sr:
-        waveform = torchaudio.transforms.Resample(sr, target_sr)(waveform)
+        waveform = _get_resampler(sr, target_sr)(waveform)
 
     if compact_silence:
         waveform = trim_and_compact_speech(waveform, target_sr=target_sr)

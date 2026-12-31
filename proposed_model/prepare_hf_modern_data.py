@@ -20,21 +20,52 @@ import torch
 import torchaudio
 
 
-def _decode_hf_audio(audio_dict: dict, target_sr: int = 16000) -> Tuple[np.ndarray, int]:
-    """Decode HF Audio(decode=False) bytes robustly without requiring torchcodec."""
+def _decode_hf_audio(audio_dict: dict, target_sr: int = 16000, resamplers: dict = None) -> Tuple[np.ndarray, int]:
+    """Decode HF Audio(decode=False) bytes robustly across WAV/FLAC/MP3/OGG."""
     raw_bytes = audio_dict.get("bytes")
+    w = None
+    sr = None
     if raw_bytes is not None:
-        data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+        try:
+            data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            w = torch.from_numpy(data)
+            if w.dim() == 2:
+                w = w.t()
+        except Exception:
+            import av
+            container = av.open(io.BytesIO(raw_bytes))
+            stream = next(s for s in container.streams if s.type == "audio")
+            sr = stream.rate or stream.sample_rate
+            frames = []
+            for packet in container.demux(stream):
+                for frame in packet.decode():
+                    arr = frame.to_ndarray()
+                    if arr.dtype == np.int16:
+                        arr = arr.astype(np.float32) / 32768.0
+                    elif arr.dtype == np.int32:
+                        arr = arr.astype(np.float32) / 2147483648.0
+                    else:
+                        arr = arr.astype(np.float32)
+                    frames.append(torch.from_numpy(arr))
+            container.close()
+            w = torch.cat(frames, dim=-1)
     elif audio_dict.get("path") and os.path.exists(audio_dict["path"]):
         data, sr = sf.read(audio_dict["path"], dtype="float32")
+        w = torch.from_numpy(data)
+        if w.dim() == 2:
+            w = w.t()
     else:
         raise ValueError("Missing audio bytes and file path")
 
-    w = torch.from_numpy(data)
     if w.dim() == 2:
-        w = w.t().mean(dim=0)
+        w = w.mean(dim=0)
     if sr != target_sr:
-        w = torchaudio.transforms.Resample(sr, target_sr)(w)
+        if resamplers is not None:
+            if sr not in resamplers:
+                resamplers[sr] = torchaudio.transforms.Resample(sr, target_sr)
+            w = resamplers[sr](w)
+        else:
+            w = torchaudio.transforms.Resample(sr, target_sr)(w)
         sr = target_sr
     return w.numpy().astype(np.float32), sr
 
@@ -79,6 +110,7 @@ def prepare_indictts_and_indian_accent(
     ds = ds.cast_column("audio", Audio(decode=False))
 
     real_saved, fake_saved = 0, 0
+    resamplers = {}
     for idx, row in enumerate(ds):
         lbl = row.get("is_tts", -1)
         if lbl not in (0, 1):
@@ -93,7 +125,7 @@ def prepare_indictts_and_indian_accent(
             continue
 
         try:
-            wav, sr = _decode_hf_audio(row["audio"])
+            wav, sr = _decode_hf_audio(row["audio"], resamplers=resamplers)
         except Exception:
             continue
 
@@ -121,7 +153,7 @@ def prepare_indictts_and_indian_accent(
         if cv_saved >= indian_cv_real_cap:
             break
         try:
-            wav, sr = _decode_hf_audio(row["audio"])
+            wav, sr = _decode_hf_audio(row["audio"], resamplers=resamplers)
         except Exception:
             continue
         if len(wav) < int(0.6 * sr):
@@ -129,6 +161,10 @@ def prepare_indictts_and_indian_accent(
         split = _pick_split(rng, val_ratio, test_ratio)
         _save_wav(suite_dir, split, "real", f"cv_in_en_r_{cv_saved:05d}.wav", wav, sr)
         cv_saved += 1
+
+    assert real_saved > 0 and fake_saved > 0, f"IndicTTS preparation failed: real={real_saved}, fake={fake_saved}"
+    if indian_cv_real_cap > 0 and cv_saved == 0:
+        raise RuntimeError("Failed to decode any samples from Common_Voice_Indian_Accent")
 
     with open(marker, "w", encoding="utf-8") as f:
         f.write(f"indictts_real={real_saved},cv_real={cv_saved},indictts_fake={fake_saved}\n")
@@ -152,9 +188,10 @@ def prepare_modern_tts(out_root: str, val_ratio: float = 0.10, test_ratio: float
     ds = ds.cast_column("audio", Audio(decode=False))
 
     real_cnt, fake_cnt = 0, 0
+    resamplers = {}
     for idx, row in enumerate(ds):
         try:
-            wav, sr = _decode_hf_audio(row["audio"])
+            wav, sr = _decode_hf_audio(row["audio"], resamplers=resamplers)
         except Exception:
             continue
         if len(wav) < int(0.5 * sr):
@@ -174,6 +211,8 @@ def prepare_modern_tts(out_root: str, val_ratio: float = 0.10, test_ratio: float
         else:
             _save_wav(mod_dir, split, "real", f"mod_r_{real_cnt:05d}.wav", wav, sr)
             real_cnt += 1
+
+    assert real_cnt > 0 and fake_cnt > 0, f"modern_tts preparation failed: real={real_cnt}, fake={fake_cnt}"
 
     with open(marker, "w", encoding="utf-8") as f:
         f.write(f"real={real_cnt},fake={fake_cnt}\n")

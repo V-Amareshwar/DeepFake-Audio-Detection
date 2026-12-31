@@ -82,25 +82,79 @@ class MultiScaleSEResBlock(nn.Module):
         return out[..., :min_t] + res[..., :min_t]
 
 
+class SpectroTemporal2DStem(nn.Module):
+    """
+    2D Spectro-Temporal convolutional front-end over stacked (LogMel, LogLin, DeltaMel, DeltaLin)
+    streams [B, S, n_bands, T]. Preserves adjacent-frequency harmonic grids (4-8 kHz vocoder
+    artifacts) before pooling into 4 frequency sub-bands (0-2, 2-4, 4-6, 6-8 kHz).
+    """
+
+    def __init__(self, n_streams: int, n_bands: int, hidden_size: int = 64, use_instancenorm: bool = True):
+        super().__init__()
+        self.n_streams = n_streams
+        self.n_bands = n_bands
+        norm2d = (lambda c: nn.InstanceNorm2d(c, affine=True)) if use_instancenorm else nn.BatchNorm2d
+        norm1d = (lambda c: nn.InstanceNorm1d(c, affine=True)) if use_instancenorm else nn.BatchNorm1d
+
+        self.conv2d_1 = nn.Conv2d(n_streams, 24, kernel_size=3, stride=1, padding=1)
+        self.bn2d_1 = norm2d(24)
+        self.conv2d_2 = nn.Conv2d(24, 32, kernel_size=3, stride=(2, 1), padding=1)
+        self.bn2d_2 = norm2d(32)
+        self.proj = nn.Conv1d(32 * 4, hidden_size, kernel_size=1)
+        self.proj_norm = norm1d(hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, T = x.shape
+        h2 = x.view(B, self.n_streams, self.n_bands, T)
+        h2 = F.silu(self.bn2d_1(self.conv2d_1(h2)))
+        h2 = F.silu(self.bn2d_2(self.conv2d_2(h2)))  # [B, 32, F//2, T]
+        f_bins = h2.size(2)
+        pool_k = max(1, f_bins // 4)
+        pooled = F.avg_pool2d(h2, kernel_size=(pool_k, 1), stride=(pool_k, 1))[:, :, :4, :]  # [B, 32, 4, T]
+        flat = pooled.reshape(B, 32 * 4, T)
+        return F.silu(self.proj_norm(self.proj(flat)))
+
+
 class MultiScaleSEEncoder(nn.Module):
     """Projects acoustic features [B, C_in, T] -> compact [B, H, T//4] embeddings."""
 
-    def __init__(self, in_channels: int, hidden_size: int = 48, use_multiscale: bool = True, use_instancenorm: bool = True):
+    def __init__(
+        self,
+        in_channels: int,
+        hidden_size: int = 48,
+        use_multiscale: bool = True,
+        use_instancenorm: bool = True,
+        use_2d_frontend: bool = False,
+        n_bands: int = 64,
+    ):
         super().__init__()
         norm_cls = (lambda c: nn.InstanceNorm1d(c, affine=True)) if use_instancenorm else nn.BatchNorm1d
-        self.stem = nn.Sequential(
-            nn.Conv1d(in_channels, hidden_size, kernel_size=3, stride=1, padding=1),
-            norm_cls(hidden_size),
-            nn.SiLU(),
-        )
+        if use_2d_frontend:
+            n_streams = max(1, in_channels // max(1, n_bands))
+            self.stem = SpectroTemporal2DStem(
+                n_streams=n_streams,
+                n_bands=n_bands,
+                hidden_size=hidden_size,
+                use_instancenorm=use_instancenorm,
+            )
+        else:
+            self.stem = nn.Sequential(
+                nn.Conv1d(in_channels, hidden_size, kernel_size=3, stride=1, padding=1),
+                norm_cls(hidden_size),
+                nn.SiLU(),
+            )
         self.block1 = MultiScaleSEResBlock(hidden_size, stride=2, use_multiscale=use_multiscale, use_instancenorm=use_instancenorm)
         self.block2 = MultiScaleSEResBlock(hidden_size, stride=2, use_multiscale=use_multiscale, use_instancenorm=use_instancenorm)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_multirate(self, x: torch.Tensor):
         x = self.stem(x)
-        x = self.block1(x)
-        x = self.block2(x)
-        return x
+        fast = self.block1(x)
+        slow = self.block2(fast)
+        return fast, slow
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        _, slow = self.forward_multirate(x)
+        return slow
 
 
 class CfCCell(nn.Module):
@@ -271,9 +325,11 @@ class CodecFlowNet(nn.Module):
         use_multiscale: bool = True,
         use_instancenorm: bool = True,
         use_attention: bool = True,
+        use_2d_frontend: bool = False,
         dropout: float = 0.15,
     ):
         super().__init__()
+        self.use_2d_frontend = use_2d_frontend
         self.frontend = DualAcousticFrontend(
             sample_rate=sample_rate,
             n_fft=n_fft,
@@ -286,6 +342,8 @@ class CodecFlowNet(nn.Module):
             hidden_size=hidden_size,
             use_multiscale=use_multiscale,
             use_instancenorm=use_instancenorm,
+            use_2d_frontend=use_2d_frontend,
+            n_bands=n_bands,
         )
         if temporal_mode == "cfc":
             self.temporal = BiCfCLayer(hidden_size=hidden_size)
@@ -293,6 +351,10 @@ class CodecFlowNet(nn.Module):
             self.temporal = RK4LTCLayer(hidden_size=hidden_size)
         else:
             raise ValueError(f"Unsupported temporal_mode: {temporal_mode}")
+
+        if use_2d_frontend:
+            self.dual_rate_proj = nn.Linear(hidden_size, hidden_size)
+            self.dual_rate_norm = nn.LayerNorm(hidden_size)
 
         self.head = AttentiveStatsAndLocalizationHead(
             hidden_size=hidden_size,
@@ -302,9 +364,17 @@ class CodecFlowNet(nn.Module):
 
     def forward_with_details(self, waveform: torch.Tensor) -> dict:
         feats = self.frontend(waveform)           # [B, C, T]
-        emb = self.encoder(feats)                 # [B, H, T']
-        seq = emb.transpose(1, 2)                 # [B, T', H]
-        dyn = self.temporal(seq)                  # [B, T', H]
+        if self.use_2d_frontend:
+            fast, slow = self.encoder.forward_multirate(feats)
+            slow_dyn = self.temporal(slow.transpose(1, 2))
+            fast_pooled = F.avg_pool1d(fast, kernel_size=2, stride=2)
+            t_out = min(slow_dyn.size(1), fast_pooled.size(-1))
+            fast_seq = fast_pooled[:, :, :t_out].transpose(1, 2)
+            dyn = self.dual_rate_norm(slow_dyn[:, :t_out, :] + F.silu(self.dual_rate_proj(fast_seq)))
+        else:
+            emb = self.encoder(feats)             # [B, H, T']
+            seq = emb.transpose(1, 2)             # [B, T', H]
+            dyn = self.temporal(seq)              # [B, T', H]
         return self.head(dyn)
 
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:

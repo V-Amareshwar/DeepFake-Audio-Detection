@@ -67,6 +67,7 @@ def load_proposed_checkpoint(ckpt_path: str, device: torch.device) -> CodecFlowN
         use_multiscale=cfg.get("use_multiscale", True),
         use_instancenorm=cfg.get("use_instancenorm", True),
         use_attention=cfg.get("use_attention", True),
+        use_2d_frontend=cfg.get("use_2d_frontend", False),
     ).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()

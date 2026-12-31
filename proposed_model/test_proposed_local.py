@@ -12,8 +12,8 @@ from proposed_model.train_kaggle import compute_joint_loss, mix_partial_spoof_ba
 
 
 def main():
-    print("1. Instantiating CodecFlowNet (Proposed) and BaselineFlowFakeWrapper...")
-    proposed = CodecFlowNet(
+    print("1. Instantiating CodecFlowNet v1, CodecFlowNet v2 (2D Dual-Rate), and BaselineFlowFakeWrapper...")
+    proposed_v1 = CodecFlowNet(
         sample_rate=16000,
         n_fft=512,
         hop_length=160,
@@ -21,19 +21,34 @@ def main():
         hidden_size=48,
         feature_mode="dual_delta",
         temporal_mode="cfc",
+        use_2d_frontend=False,
+    )
+    proposed = CodecFlowNet(
+        sample_rate=16000,
+        n_fft=512,
+        hop_length=160,
+        n_bands=64,
+        hidden_size=64,
+        feature_mode="dual_delta_all",
+        temporal_mode="cfc",
+        use_2d_frontend=True,
     )
     baseline = BaselineFlowFakeWrapper(checkpoint_path="MLAAD_Trained_Model.pth")
 
+    p1_params = proposed_v1.count_parameters()
     p_params = proposed.count_parameters()
     b_params = sum(p.numel() for p in baseline.parameters())
     p_kb = model_disk_size_kb(proposed)
     b_kb = model_disk_size_kb(baseline)
-    print(f"   Proposed Params: {p_params:,} ({p_kb:.1f} KB)")
-    print(f"   Baseline Params: {b_params:,} ({b_kb:.1f} KB)")
+    print(f"   Proposed v1 Params: {p1_params:,}")
+    print(f"   Proposed v2 Params: {p_params:,} ({p_kb:.1f} KB)")
+    print(f"   Baseline Params   : {b_params:,} ({b_kb:.1f} KB)")
 
-    print("2. Verifying forward pass, segment localization, and backward gradients...")
+    print("2. Verifying forward pass, v1 compat, segment localization, and backward gradients...")
     wav = torch.randn(4, 16000 * 4)  # 4-second clips at 16 kHz
     lbl = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    out_v1 = proposed_v1.forward_with_details(wav)
+    assert out_v1["clip_logit"].shape == (4,)
 
     aug = CodecChannelAugment()
     aug.train()

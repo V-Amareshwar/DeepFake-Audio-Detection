@@ -93,20 +93,25 @@ def compute_joint_loss(
     outputs: dict,
     clip_labels: torch.Tensor,
     cut_ratios: torch.Tensor,
-    pos_weight: torch.Tensor,
+    pos_weight: torch.Tensor = None,
     seg_loss_weight: float = 0.35,
+    label_smooth: float = 0.03,
 ) -> torch.Tensor:
     """
-    Joint Clip-Level + Segment-Level Supervision:
-    - Clip BCEWithLogitsLoss (with class balance pos_weight)
-    - Segment BCE loss on localized predictions so ending splices spike strongly as Fake
-    - Max-fake consistency: for fake clips, the minimum real segment score should be low
+    Joint Clip-Level + Segment-Level Supervision with dynamic post-splice class weighting
+    and gentle label smoothing for calibrated out-of-distribution probabilities.
     """
     clip_logit = outputs["clip_logit"]
     seg_logits = outputs["segment_logits"]  # [B, T']
     B, T_seg = seg_logits.shape
 
-    clip_loss = F.binary_cross_entropy_with_logits(clip_logit, clip_labels, pos_weight=pos_weight)
+    # Recompute exact batch balance AFTER partial-spoof splicing so real/fake odds remain 1:1
+    n_pos = float((clip_labels > 0.5).sum().item())
+    n_neg = float((clip_labels <= 0.5).sum().item())
+    dyn_pw = torch.tensor([min(4.0, max(0.25, n_neg / max(n_pos, 1.0)))], device=clip_logit.device)
+
+    smooth_clip = clip_labels * (1.0 - 2.0 * label_smooth) + label_smooth
+    clip_loss = F.binary_cross_entropy_with_logits(clip_logit, smooth_clip, pos_weight=dyn_pw)
 
     # Build segment-level targets [B, T']
     t_grid = torch.linspace(0.0, 1.0, T_seg, device=seg_logits.device).unsqueeze(0).expand(B, T_seg)
@@ -115,18 +120,18 @@ def compute_joint_loss(
         if clip_labels[i] > 0.5:
             seg_targets[i] = 1.0
         elif cut_ratios[i] < 0.99:
-            # Real up to cut_ratios[i], Fake after cut_ratios[i]
             seg_targets[i] = (t_grid[i] < cut_ratios[i]).float()
         else:
             seg_targets[i] = 0.0
 
-    seg_loss = F.binary_cross_entropy_with_logits(seg_logits, seg_targets)
+    smooth_seg = seg_targets * (1.0 - 2.0 * label_smooth) + label_smooth
+    seg_loss = F.binary_cross_entropy_with_logits(seg_logits, smooth_seg)
 
-    # Worst-segment constraint: forces at least one segment in fake clips to predict 0 (fake)
+    # Mild worst-segment constraint to localize spliced fake endings without over-penalizing stops
     min_seg_logit, _ = seg_logits.min(dim=1)
-    worst_loss = F.binary_cross_entropy_with_logits(min_seg_logit, clip_labels, pos_weight=pos_weight)
+    worst_loss = F.binary_cross_entropy_with_logits(min_seg_logit, smooth_clip, pos_weight=dyn_pw)
 
-    return clip_loss + seg_loss_weight * seg_loss + 0.25 * worst_loss
+    return clip_loss + seg_loss_weight * seg_loss + 0.15 * worst_loss
 
 
 @torch.no_grad()
@@ -202,8 +207,9 @@ def train_one_seed(args, seed: int):
     print(f"[Seed {seed}] Train: {len(train_ds)} ({real_cnt} real, {fake_cnt} fake, pos_weight={pos_weight_val:.2f}) | Val: {len(val_ds)}")
 
     num_workers = 0 if os.name == "nt" else args.num_workers
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=True)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    dl_extra = {"persistent_workers": True, "prefetch_factor": 4} if num_workers > 0 else {}
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=True, **dl_extra)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=num_workers, pin_memory=True, **dl_extra)
 
     model = CodecFlowNet(
         sample_rate=16000,
@@ -216,6 +222,7 @@ def train_one_seed(args, seed: int):
         use_multiscale=not args.no_multiscale,
         use_instancenorm=not args.no_instancenorm,
         use_attention=not args.no_attention,
+        use_2d_frontend=args.use_2d_frontend,
     ).to(device)
     if args.resume_ckpt and os.path.exists(args.resume_ckpt):
         r_ckpt = torch.load(args.resume_ckpt, map_location=device)
@@ -230,7 +237,7 @@ def train_one_seed(args, seed: int):
 
     n_params = model.count_parameters()
     size_kb = model_disk_size_kb(model)
-    print(f"[Model] CodecFlowNet | params={n_params:,} | size={size_kb:.1f} KB | feature={args.feature_mode} | temporal={args.temporal_mode}")
+    print(f"[Model] CodecFlowNet | params={n_params:,} | size={size_kb:.1f} KB | feature={args.feature_mode} | temporal={args.temporal_mode} | 2d_dualrate={args.use_2d_frontend}")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
@@ -310,6 +317,7 @@ def train_one_seed(args, seed: int):
                         "use_multiscale": not args.no_multiscale,
                         "use_instancenorm": not args.no_instancenorm,
                         "use_attention": not args.no_attention,
+                        "use_2d_frontend": args.use_2d_frontend,
                         "duration_s": args.duration_s,
                     },
                     "best_val_metrics": val_m,
@@ -362,8 +370,9 @@ def parse_args():
     # Architecture & ablation knobs
     p.add_argument("--n_bands", type=int, default=64)
     p.add_argument("--hidden_size", type=int, default=48)
-    p.add_argument("--feature_mode", type=str, default="dual_delta", choices=["mel", "lfcc", "dual", "dual_delta"])
+    p.add_argument("--feature_mode", type=str, default="dual_delta", choices=["mel", "lfcc", "dual", "dual_delta", "dual_delta_all"])
     p.add_argument("--temporal_mode", type=str, default="cfc", choices=["cfc", "rk4_ltc"])
+    p.add_argument("--use_2d_frontend", action="store_true", help="Enable 2D spectro-temporal stem + dual-rate fusion (v2)")
     p.add_argument("--no_multiscale", action="store_true")
     p.add_argument("--no_instancenorm", action="store_true")
     p.add_argument("--no_attention", action="store_true")
