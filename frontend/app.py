@@ -1,4 +1,5 @@
 import os
+import sys
 import io
 import time
 import math
@@ -10,6 +11,13 @@ import torchaudio
 import numpy as np
 import matplotlib.pyplot as plt
 import streamlit as st
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from proposed_model.datasets import repeat_pad_waveform, trim_and_compact_speech
+from proposed_model.model import CodecFlowNet
 
 # ==============================================================================
 # PAGE CONFIGURATION & STYLING
@@ -77,6 +85,18 @@ st.markdown("""
         background: linear-gradient(135deg, rgba(0, 230, 118, 0.12) 0%, rgba(0, 200, 83, 0.05) 100%);
         border: 2px solid #00e676;
         box-shadow: 0 0 35px rgba(0, 230, 118, 0.25);
+    }
+
+    .verdict-partial {
+        background: linear-gradient(135deg, rgba(255, 145, 0, 0.14) 0%, rgba(255, 87, 34, 0.06) 100%);
+        border: 2px solid #ff9100;
+        box-shadow: 0 0 35px rgba(255, 145, 0, 0.25);
+    }
+
+    .verdict-borderline {
+        background: linear-gradient(135deg, rgba(255, 214, 0, 0.12) 0%, rgba(255, 171, 0, 0.05) 100%);
+        border: 2px solid #ffd600;
+        box-shadow: 0 0 30px rgba(255, 214, 0, 0.2);
     }
     
     .verdict-title {
@@ -151,10 +171,11 @@ def rk4_step(func, t, y, dt):
     return y + dt * (k1 + 2*k2 + 2*k3 + k4) / 6
 
 class LiquidTimeConstantCell(nn.Module):
-    def __init__(self, input_size: int = 32, hidden_size: int = 32, tau_init: float = 0.1, solver_type: str = 'rk4'):
+    def __init__(self, input_size: int = 32, hidden_size: int = 32, tau_init: float = 0.1, solver_type: str = 'rk4', use_tanh_synapse: bool = False):
         super().__init__()
         self.input_size = input_size
         self.hidden_size = hidden_size
+        self.use_tanh_synapse = use_tanh_synapse
         self.W_in = nn.Linear(input_size, hidden_size)
         self.W_rec = nn.Linear(hidden_size, hidden_size)
         self.log_tau = nn.Parameter(torch.full((hidden_size,), math.log(tau_init)))
@@ -169,8 +190,13 @@ class LiquidTimeConstantCell(nn.Module):
         gleak = self.gleak.clamp(min=0.1, max=10.0)
         cm = self.cm.clamp(min=0.1, max=10.0)
         input_contrib = self.W_in(x_input) if x_input is not None else torch.zeros_like(h)
-        syn_act = torch.sigmoid((h.unsqueeze(1) - self.mu) / self.sigma)
-        syn_curr = torch.sum(syn_act * self.erev, dim=1)
+        if self.use_tanh_synapse:
+            # Matches FOR/train_FOR.py and ITW/train_ITW.py training dynamics
+            syn_curr = torch.tanh(self.W_rec(h))
+        else:
+            # Matches MLAAD_TRAIN.py and ASV_TRAINED.py training dynamics
+            syn_act = torch.sigmoid((h.unsqueeze(1) - self.mu) / self.sigma)
+            syn_curr = torch.sum(syn_act * self.erev, dim=1)
         leak_curr = gleak * (self.vleak - h)
         total_curr = input_contrib + syn_curr + leak_curr
         dh_dt = total_curr / cm
@@ -204,10 +230,10 @@ class ConvFeatureExtractor(nn.Module):
         return x
 
 class LiqNNModel(nn.Module):
-    def __init__(self, input_size: int = 128, hidden_size: int = 32, out_size: int = 1, time_steps: int = 200, tau_init: float = 0.1):
+    def __init__(self, input_size: int = 128, hidden_size: int = 32, out_size: int = 1, time_steps: int = 200, tau_init: float = 0.1, use_tanh_synapse: bool = False):
         super().__init__()
         self.conv_extractor = ConvFeatureExtractor(input_size, hidden_size)
-        self.ltc_cell = LiquidTimeConstantCell(hidden_size, hidden_size, tau_init=tau_init, solver_type='rk4')
+        self.ltc_cell = LiquidTimeConstantCell(hidden_size, hidden_size, tau_init=tau_init, solver_type='rk4', use_tanh_synapse=use_tanh_synapse)
         self.final_fc = nn.Linear(hidden_size, out_size)
         self.time_steps = time_steps
         self.hidden_size = hidden_size
@@ -227,7 +253,12 @@ class LiqNNModel(nn.Module):
 # ==============================================================================
 # MODEL REGISTRY
 # ==============================================================================
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROPOSED_WEIGHTS_DIR = os.path.join(BASE_DIR, "proposed_model", "trained_weights")
+PROPOSED_MODELS = {
+    "Seed 42 (Val 93.1% | EER 6.45%)": os.path.join(PROPOSED_WEIGHTS_DIR, "codecflow_multi_seed42", "best_model.pth"),
+    "Seed 43 (Val 93.2% | EER 6.35%)": os.path.join(PROPOSED_WEIGHTS_DIR, "codecflow_multi_seed43", "best_model.pth"),
+    "Seed 44 (Val 92.9% | EER 6.15%)": os.path.join(PROPOSED_WEIGHTS_DIR, "codecflow_multi_seed44", "best_model.pth"),
+}
 
 AVAILABLE_MODELS = {
     "🌐 MLAAD Model (Specialist for ElevenLabs, TTS & Voice Clones)": os.path.join(BASE_DIR, "MLAAD_Trained_Model.pth"),
@@ -237,9 +268,33 @@ AVAILABLE_MODELS = {
 }
 
 @st.cache_resource(show_spinner=False)
+def load_proposed_ensemble():
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    loaded = {}
+    for label, path in PROPOSED_MODELS.items():
+        if os.path.exists(path):
+            ckpt = torch.load(path, map_location=device)
+            cfg = ckpt.get("config", {})
+            model = CodecFlowNet(
+                n_bands=cfg.get("n_bands", 64),
+                hidden_size=cfg.get("hidden_size", 48),
+                feature_mode=cfg.get("feature_mode", "dual_delta"),
+                temporal_mode=cfg.get("temporal_mode", "cfc"),
+                use_multiscale=cfg.get("use_multiscale", True),
+                use_instancenorm=cfg.get("use_instancenorm", True),
+                use_attention=cfg.get("use_attention", True),
+            ).to(device)
+            model.load_state_dict(ckpt["model_state_dict"])
+            model.eval()
+            loaded[label] = model
+    return loaded, device
+
+@st.cache_resource(show_spinner=False)
 def load_single_model(checkpoint_path: str):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = LiqNNModel(input_size=128, hidden_size=32, out_size=1, time_steps=200).to(device)
+    fname = os.path.basename(checkpoint_path).upper()
+    use_tanh = ("FOR_" in fname) or ("ITW_" in fname)
+    model = LiqNNModel(input_size=128, hidden_size=32, out_size=1, time_steps=200, use_tanh_synapse=use_tanh).to(device)
     if os.path.exists(checkpoint_path):
         ckpt = torch.load(checkpoint_path, map_location=device)
         state = ckpt['model_state_dict'] if 'model_state_dict' in ckpt else ckpt
@@ -356,6 +411,16 @@ def preprocess_audio_exact(file_bytes, target_sr=16000, chunk_duration_s=10, max
         resampler = torchaudio.transforms.Resample(original_sr, target_sr)
         waveform = resampler(waveform)
 
+    # 2b. Trim dead leading/trailing digital silence & collapse long pauses (> 80 ms)
+    waveform = trim_and_compact_speech(waveform, target_sr=target_sr)
+
+    # Measure effective 99% spectral bandwidth (detects Bluetooth HFP / 8kHz narrowband mics)
+    spec_mag = torch.fft.rfft(waveform).abs().pow(2)
+    freqs = torch.fft.rfftfreq(len(waveform), d=1.0 / target_sr)
+    cum_e = torch.cumsum(spec_mag, dim=0) / (spec_mag.sum() + 1e-12)
+    idx99 = min(int(torch.searchsorted(cum_e, 0.99).item()), len(freqs) - 1)
+    bandwidth_hz = float(freqs[idx99].item())
+
     raw_duration = len(waveform) / target_sr
     chunk_len = target_sr * chunk_duration_s
 
@@ -386,13 +451,38 @@ def preprocess_audio_exact(file_bytes, target_sr=16000, chunk_duration_s=10, max
             mel = mel_transform(norm_chunk)
             log_mels.append(torch.log(mel + 1e-6))
 
+    # 4. Build sliding 4.0s waveform windows for CodecFlowNet (repeat-pad short clips instead of zero-padding)
+    win_len_4s = target_sr * 4
+    stride_2s = target_sr * 2
+    windows_4s = []
+    if len(waveform) <= win_len_4s:
+        w_pad = repeat_pad_waveform(waveform, win_len_4s) if len(waveform) < win_len_4s else waveform
+        windows_4s.append((0.0, raw_duration, w_pad, True))
+    else:
+        starts = list(range(0, len(waveform) - win_len_4s + 1, stride_2s))
+        last_start = len(waveform) - win_len_4s
+        if not starts or starts[-1] != last_start:
+            starts.append(last_start)
+        if len(starts) > 12:
+            idxs = np.linspace(0, len(starts) - 1, 12, dtype=int)
+            starts = [starts[idx] for idx in idxs]
+        peak_rms = float(waveform.pow(2).mean().sqrt().item()) + 1e-8
+        for s in starts:
+            chunk = waveform[s : s + win_len_4s]
+            win_rms = float(chunk.pow(2).mean().sqrt().item())
+            is_active = win_rms >= (0.02 * peak_rms)
+            windows_4s.append((s / target_sr, (s + win_len_4s) / target_sr, chunk, is_active))
+
     return {
         "log_mels": log_mels,
         "log_mel": log_mels[0],  # for spectrogram visualization
+        "windows_4s": windows_4s,
         "raw_waveform": waveform.numpy(),
         "duration": raw_duration,
         "sr": original_sr,
-        "num_chunks": len(log_mels)
+        "bandwidth_hz": bandwidth_hz,
+        "num_chunks": len(log_mels),
+        "num_windows_4s": len(windows_4s),
     }
 
 def run_model_inference(model, device, log_mels):
@@ -408,13 +498,72 @@ def run_model_inference(model, device, log_mels):
             scores.append(prob_real)
     return float(np.mean(scores))
 
+def run_proposed_inference(models_dict, device, windows_4s, partial_alpha=0.25):
+    """
+    Evaluate all 4.0s sliding windows across the 3-seed CodecFlowNet ensemble.
+    Returns overall probability, per-seed probabilities, and per-window timeline scores.
+    """
+    batch_wave = torch.stack([w[2] for w in windows_4s], dim=0).to(device)  # [W, 64000]
+    seed_scores = {}
+    per_win_seed_probs = []
+
+    with torch.no_grad():
+        for label, model in models_dict.items():
+            out = model.forward_with_details(batch_wave)
+            clip_p = torch.sigmoid(out["clip_logit"])  # [W]
+            seg_p = torch.sigmoid(out["segment_logits"])  # [W, T']
+
+            win_probs = []
+            for wi, (start_s, end_s, chunk_w, is_active) in enumerate(windows_4s):
+                # Only inspect active (non-silent) segments so pauses don't lower min_seg_p
+                active_frac = min(1.0, max(0.1, (end_s - start_s) / 4.0))
+                active_bins = max(1, int(seg_p.size(1) * active_frac))
+                seg_slice = seg_p[wi, :active_bins]
+                # Compute per-segment RMS on chunk_w aligned to active_bins
+                usable = (len(chunk_w) // active_bins) * active_bins
+                if usable > 0:
+                    seg_rms = chunk_w[:usable].view(active_bins, -1).pow(2).mean(dim=1).sqrt()
+                    non_sil = seg_rms >= (float(seg_rms.max().item()) * 0.05 + 1e-8)
+                    min_seg_p = seg_slice[non_sil].min() if torch.any(non_sil) else seg_slice.min()
+                else:
+                    min_seg_p = seg_slice.min()
+                comb = (1.0 - partial_alpha) * clip_p[wi] + partial_alpha * min_seg_p
+                win_probs.append(float(comb.item()))
+
+            seed_scores[label] = float(np.mean(win_probs))
+            per_win_seed_probs.append(win_probs)
+
+    # Ensemble average per window across seeds
+    per_win_matrix = np.array(per_win_seed_probs)  # [S, W]
+    win_ensemble_probs = per_win_matrix.mean(axis=0).tolist()
+
+    timeline = []
+    for wi, (start_s, end_s, _, is_active) in enumerate(windows_4s):
+        timeline.append({
+            "start": start_s,
+            "end": end_s,
+            "prob_real": float(win_ensemble_probs[wi]),
+            "active": is_active,
+        })
+
+    active_probs = [t["prob_real"] for t in timeline if t["active"]] or [t["prob_real"] for t in timeline]
+    overall_real_prob = float(np.mean(active_probs))
+    worst_entry = min([t for t in timeline if t["active"]] or timeline, key=lambda t: t["prob_real"])
+
+    return {
+        "overall_real_prob": overall_real_prob,
+        "seed_scores": seed_scores,
+        "timeline": timeline,
+        "worst_window": worst_entry,
+    }
+
 # ==============================================================================
 # HEADER
 # ==============================================================================
 st.markdown("""
 <div class="main-header">
-    <div class="title-gradient">FlowFake Audio Forensic System</div>
-    <p class="subtitle-text">Liquid Neural Network (LTC-ODE) Deepfake Voice Detector • ElevenLabs & Synthetic Audio Hunter</p>
+    <div class="title-gradient">CodecFlowNet & FlowFake Audio Forensic System</div>
+    <p class="subtitle-text">Closed-Form Continuous Liquid Neural Network • Multi-Domain Codec-Robust Deepfake & Tamper Detector</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -427,34 +576,36 @@ with st.sidebar:
     detection_mode = st.radio(
         "Scanning Mode",
         options=[
-            "🛡️ Multi-Model Consensus (Ensemble — Recommended)",
-            "🎯 Single Model Mode"
+            "🚀 CodecFlowNet (Proposed 3-Seed — Recommended)",
+            "🛡️ Legacy FlowFake (4-Model Ensemble)",
+            "🎯 Legacy FlowFake (Single Model)"
         ],
         index=0,
-        help="Ensemble runs both the ElevenLabs/TTS specialist (MLAAD) and In-The-Wild (ITW) models together for maximum accuracy."
+        help="CodecFlowNet uses Dual LFCC+Mel+Delta features, InstanceNorm Multi-Scale SE-CNN, Bidirectional CfC, and partial-ending localization (~5.8x faster & codec-robust)."
     )
     
     single_model_name = None
+    domain_mode = "Auto"
     if "Single Model" in detection_mode:
         single_model_name = st.selectbox(
-            "Select Model",
+            "Select Legacy Model",
             options=list(AVAILABLE_MODELS.keys()),
             index=0
         )
-        
-    st.markdown("---")
-    st.markdown("### 🌐 Audio Origin / Context")
-    domain_mode = st.selectbox(
-        "Audio Source Context",
-        options=[
-            "🌐 Auto-Adaptive (Smart Domain Consensus — Recommended)",
-            "📱 YouTube / Social Media / Phone (In-The-Wild Focus)",
-            "🤖 AI Voice Generator / ElevenLabs / Narakeet (TTS Focus)",
-            "⚖️ Balanced Equal Average (25% Each)"
-        ],
-        index=0,
-        help="Adapts model weighting according to acoustic domain. Social media audio has lossy codec compression (MP3/AAC), whereas AI voice generators produce clean vocoded speech."
-    )
+    elif "Legacy FlowFake (4-Model" in detection_mode:
+        st.markdown("---")
+        st.markdown("### 🌐 Audio Origin / Context")
+        domain_mode = st.selectbox(
+            "Audio Source Context",
+            options=[
+                "🌐 Auto-Adaptive (Smart Domain Consensus — Recommended)",
+                "📱 YouTube / Social Media / Phone (In-The-Wild Focus)",
+                "🤖 AI Voice Generator / ElevenLabs / Narakeet (TTS Focus)",
+                "⚖️ Balanced Equal Average (25% Each)"
+            ],
+            index=0,
+            help="Adapts legacy model weighting according to acoustic domain."
+        )
         
     st.markdown("---")
     st.markdown("### 🎚️ Forensic Sensitivity")
@@ -479,7 +630,7 @@ with st.sidebar:
 # ==============================================================================
 # FEATURE FLAGS (Toggle on/off - set to True when requested to re-enable)
 # ==============================================================================
-ENABLE_LIVE_RECORDING = False       # Set to True when user requests live microphone recording
+ENABLE_LIVE_RECORDING = True        # Live microphone recording enabled
 ENABLE_SPECTRAL_ANALYSIS = False    # Set to True when user requests Acoustic Spectral Analysis
 ENABLE_FORENSIC_REPORT = False      # Set to True when user requests Downloadable Forensic Report
 
@@ -490,7 +641,10 @@ audio_bytes = None
 audio_filename = "recording.wav"
 
 if ENABLE_LIVE_RECORDING:
-    tab_upload, tab_mic = st.tabs(["📁 Upload Audio File", "🎙️ Live Microphone Recording"])
+    tab_upload, tab_mic = st.tabs(["📁 Upload Audio File", "🎙️ Record via Microphone"])
+    uploaded_bytes, uploaded_name = None, None
+    mic_bytes, mic_name = None, None
+
     with tab_upload:
         uploaded_file = st.file_uploader(
             "Upload audio clip (.wav, .mp3, .mpeg, .m4a, .aac, .ogg, .flac, .webm, .opus, .3gp)",
@@ -498,18 +652,34 @@ if ENABLE_LIVE_RECORDING:
             help="Upload human recording, mobile phone voice memo, or ElevenLabs voice clone to inspect."
         )
         if uploaded_file is not None:
-            audio_bytes = uploaded_file.read()
-            audio_filename = uploaded_file.name
+            uploaded_bytes = uploaded_file.getvalue()
+            uploaded_name = uploaded_file.name
 
     with tab_mic:
-        st.markdown("Record live voice to compare against synthetic voice signatures:")
+        st.markdown("Click the **🎙️ microphone icon** below to record your voice and send it directly to the detector:")
         try:
-            mic_recording = st.audio_input("Record Live Audio")
+            mic_recording = st.audio_input("🎙️ Record Live Audio")
             if mic_recording is not None:
-                audio_bytes = mic_recording.read()
-                audio_filename = "live_microphone_input.wav"
+                mic_bytes = mic_recording.getvalue()
+                mic_name = "live_microphone_recording.wav"
         except AttributeError:
             st.info("Live microphone recording requires Streamlit 1.40+. Please upload audio using the Upload tab.")
+
+    if uploaded_bytes is not None and mic_bytes is not None:
+        chosen = st.radio(
+            "Both uploaded file and mic recording are loaded — select which one to scan:",
+            options=["🎙️ Live Microphone Recording", f"📁 Uploaded File ({uploaded_name})"],
+            index=0,
+            horizontal=True,
+        )
+        if "Microphone" in chosen:
+            audio_bytes, audio_filename = mic_bytes, mic_name
+        else:
+            audio_bytes, audio_filename = uploaded_bytes, uploaded_name
+    elif mic_bytes is not None:
+        audio_bytes, audio_filename = mic_bytes, mic_name
+    elif uploaded_bytes is not None:
+        audio_bytes, audio_filename = uploaded_bytes, uploaded_name
 else:
     uploaded_file = st.file_uploader(
         "Upload audio clip (.wav, .mp3, .mpeg, .m4a, .aac, .ogg, .flac, .webm, .opus, .3gp)",
@@ -517,7 +687,7 @@ else:
         help="Upload human recording, mobile phone voice memo, or ElevenLabs voice clone to inspect."
     )
     if uploaded_file is not None:
-        audio_bytes = uploaded_file.read()
+        audio_bytes = uploaded_file.getvalue()
         audio_filename = uploaded_file.name
 
 # ==============================================================================
@@ -542,19 +712,37 @@ if audio_bytes is not None:
         """, unsafe_allow_html=True)
 
     if st.button("🔍 Run Forensic Deepfake Detection", type="primary", use_container_width=True):
-        with st.spinner("Analyzing micro-temporal acoustic flow and neural vocal tract dynamics across audio windows..."):
+        with st.spinner("Analyzing dual-stream spectral trajectories across the full audio timeline..."):
             t_start = time.time()
             prep = preprocess_audio_exact(audio_bytes)
             if prep is None:
                 st.error("⚠️ Could not decode or parse this audio file. Please ensure it is a valid audio file.")
                 st.stop()
             
-            # Load and evaluate models
             model_scores = {}
             domain_rationale = ""
+            timeline_windows = []
+            worst_window = None
+            scanned_window_count = prep["num_chunks"]
             
-            if "Ensemble" in detection_mode:
-                # Run all 4 models across extracted audio windows
+            if "CodecFlowNet" in detection_mode:
+                prop_models, dev = load_proposed_ensemble()
+                if not prop_models:
+                    st.error("⚠️ Trained CodecFlowNet weights not found under proposed_model/trained_weights/.")
+                    st.stop()
+                res = run_proposed_inference(prop_models, dev, prep["windows_4s"], partial_alpha=0.25)
+                final_real_prob = res["overall_real_prob"]
+                model_scores = res["seed_scores"]
+                timeline_windows = res["timeline"]
+                worst_window = res["worst_window"]
+                scanned_window_count = prep["num_windows_4s"]
+                active_engine_name = f"🚀 CodecFlowNet ({len(prop_models)}-Seed BiCfC Ensemble)"
+                domain_rationale = (
+                    f"🚀 CodecFlowNet scanned all {scanned_window_count} full-coverage 4.0s windows "
+                    f"(0.0s → {prep['duration']:.2f}s) using Dual LFCC+Mel+Delta features, InstanceNorm Multi-Scale SE-CNN, "
+                    f"and Bidirectional CfC with ending-segment localization."
+                )
+            elif "Legacy FlowFake (4-Model" in detection_mode:
                 for name, path in AVAILABLE_MODELS.items():
                     m, dev, ok = load_single_model(path)
                     if ok:
@@ -566,7 +754,6 @@ if audio_bytes is not None:
                 asv_score = [v for k, v in model_scores.items() if "ASVspoof" in k][0]
                 for_score = [v for k, v in model_scores.items() if "FoR" in k][0]
                 
-                # Intelligent Domain Consensus Arbitration
                 if "Social Media" in domain_mode:
                     final_real_prob = 0.65 * itw_score + 0.35 * for_score
                     domain_rationale = "📱 Social Media / In-The-Wild preset: Prioritizing models robust against lossy audio compression (MP3/AAC) and ambient acoustics."
@@ -576,16 +763,10 @@ if audio_bytes is not None:
                 elif "Balanced" in domain_mode:
                     final_real_prob = 0.25 * (mlaad_score + itw_score + asv_score + for_score)
                     domain_rationale = "⚖️ Balanced Equal Consensus: 25% equal weight across all 4 benchmark models."
-                else:  # Auto-Adaptive Smart Arbitration
-                    # Case 1: Real-World authentic speech (YouTube / Social Media / Phone)
-                    # When ITW and FoR both show authentic human characteristics (> 70%),
-                    # lossy MP3/AAC compression often causes studio-only models (MLAAD/ASV) to throw false alarms.
+                else:
                     if itw_score >= 0.70 and for_score >= 0.70 and (mlaad_score < 0.20 or asv_score < 0.20):
                         final_real_prob = 0.65 * itw_score + 0.35 * for_score
                         domain_rationale = "🌐 Auto-Adaptive Arbitration: Genuine vocal tract dynamics confirmed by real-world models (In-The-Wild & FoR). Lossy compression artifacts (MP3/AAC) discounted."
-                    # Case 2: Clean Synthetic TTS (Narakeet / ElevenLabs / Voice Clones)
-                    # When TTS specialist models detect vocoder phase anomalies (< 15% real),
-                    # clean synthetic speech can bypass ITW because it lacks YouTube compression noise.
                     elif mlaad_score <= 0.15 and asv_score <= 0.15 and itw_score > 0.40:
                         final_real_prob = 0.65 * mlaad_score + 0.35 * asv_score
                         domain_rationale = "🌐 Auto-Adaptive Arbitration: Unnatural glottal airflow and vocoder signatures detected by TTS specialists (MLAAD & ASVspoof). Neural voice synthesis confirmed."
@@ -593,7 +774,7 @@ if audio_bytes is not None:
                         final_real_prob = (0.35 * itw_score) + (0.35 * mlaad_score) + (0.15 * asv_score) + (0.15 * for_score)
                         domain_rationale = "🌐 Auto-Adaptive Arbitration: Multi-model consensus aggregated across domains."
                 
-                active_engine_name = "🛡️ Multi-Model Ensemble (LTC Consensus)"
+                active_engine_name = "🛡️ Legacy FlowFake (4-Model Ensemble)"
             else:
                 m_path = AVAILABLE_MODELS[single_model_name]
                 m, dev, ok = load_single_model(m_path)
@@ -604,18 +785,27 @@ if audio_bytes is not None:
                 
             t_infer = time.time() - t_start
 
-        # Classification decision based on sensitivity threshold
-        # In FlowFake: 1.0 = Real, 0.0 = Fake
-        # Therefore: If probability of real < threshold -> FAKE!
-        is_real = final_real_prob >= decision_threshold
+        # Classification decision with Partial/Ending Tampering & Borderline checks
         synthetic_prob = (1.0 - final_real_prob) * 100.0
         human_prob = final_real_prob * 100.0
-        
-        confidence = human_prob if is_real else synthetic_prob
 
-        # Display Verdict Banner
-        if not is_real:
-            analysis_text = f"Synthetic acoustic markers detected! Artificial vocal cord glottal airflow and spectral discontinuities identified ({synthetic_prob:.1f}% synthetic probability)."
+        partial_fake_cutoff = max(0.28, decision_threshold - 0.15)
+        has_partial_fake = (
+            worst_window is not None
+            and len(timeline_windows) > 1
+            and final_real_prob >= decision_threshold
+            and worst_window["prob_real"] < partial_fake_cutoff
+        )
+        is_borderline = (
+            not has_partial_fake
+            and abs(final_real_prob - decision_threshold) <= 0.06
+        )
+
+        if final_real_prob < decision_threshold:
+            is_real = False
+            verdict_label = "FAKE (AI Generated Deepfake)"
+            confidence = synthetic_prob
+            analysis_text = f"Synthetic acoustic markers detected! Artificial vocal tract dynamics and high-frequency vocoder artifacts identified ({synthetic_prob:.1f}% synthetic probability)."
             st.markdown(f"""
             <div class="verdict-box verdict-fake">
                 <div class="verdict-title" style="color: #ff1744;">🔴 VERDICT: FAKE (AI Generated Deepfake)</div>
@@ -623,8 +813,43 @@ if audio_bytes is not None:
                 <div class="verdict-analysis"><b>Forensic Finding:</b> {analysis_text}</div>
             </div>
             """, unsafe_allow_html=True)
+        elif has_partial_fake:
+            is_real = False
+            verdict_label = "PARTIALLY FAKE (Synthetic Segment Detected)"
+            worst_fake_pct = (1.0 - worst_window["prob_real"]) * 100.0
+            confidence = worst_fake_pct
+            analysis_text = (
+                f"Tampered / spliced audio detected! Most of the clip appears human ({human_prob:.1f}% average), "
+                f"but the segment from <b>{worst_window['start']:.1f}s – {worst_window['end']:.1f}s</b> scored "
+                f"<b>{worst_fake_pct:.1f}% FAKE</b>."
+            )
+            st.markdown(f"""
+            <div class="verdict-box verdict-partial">
+                <div class="verdict-title" style="color: #ff9100;">🟠 VERDICT: PARTIALLY FAKE ({worst_window['start']:.1f}s – {worst_window['end']:.1f}s Tampered)</div>
+                <div class="verdict-score" style="color: #ff9100;">{worst_fake_pct:.1f}% Fake Segment</div>
+                <div class="verdict-analysis"><b>Forensic Finding:</b> {analysis_text}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        elif is_borderline:
+            is_real = final_real_prob >= decision_threshold
+            verdict_label = "BORDERLINE / NEEDS REVIEW"
+            confidence = max(human_prob, synthetic_prob)
+            analysis_text = (
+                f"Ambiguous acoustic signals near the {decision_threshold*100:.0f}% threshold "
+                f"(Human: {human_prob:.1f}% | Fake: {synthetic_prob:.1f}%). Manual review or higher-quality audio recommended."
+            )
+            st.markdown(f"""
+            <div class="verdict-box verdict-borderline">
+                <div class="verdict-title" style="color: #ffd600;">🟡 VERDICT: BORDERLINE / INCONCLUSIVE</div>
+                <div class="verdict-score" style="color: #ffd600;">{confidence:.1f}%</div>
+                <div class="verdict-analysis"><b>Forensic Finding:</b> {analysis_text}</div>
+            </div>
+            """, unsafe_allow_html=True)
         else:
-            analysis_text = f"Authentic human vocal tract physics verified. Natural micro-airflow fluid dynamics consistent with genuine organic speech ({human_prob:.1f}% authentic probability)."
+            is_real = True
+            verdict_label = "REAL (Authentic Human Voice)"
+            confidence = human_prob
+            analysis_text = f"Authentic human vocal tract physics verified across the full timeline ({human_prob:.1f}% authentic probability)."
             st.markdown(f"""
             <div class="verdict-box verdict-real">
                 <div class="verdict-title" style="color: #00e676;">🟢 VERDICT: REAL (Authentic Human Voice)</div>
@@ -635,6 +860,18 @@ if audio_bytes is not None:
 
         if domain_rationale:
             st.info(f"💡 **Forensic Context Analysis:** {domain_rationale}")
+
+        bw_hz = prep.get("bandwidth_hz", 8000.0)
+        st.caption(
+            f"🎛️ **Signal Diagnostics:** Input Rate `{prep['sr']} Hz` • Effective Bandwidth `~{bw_hz:.0f} Hz` • Active Speech `{prep['duration']:.2f}s`"
+        )
+        if bw_hz < 4200.0:
+            st.warning(
+                f"🎧 **Narrowband / Bluetooth Hands-Free Mic Detected (~{bw_hz:.0f} Hz bandwidth):** "
+                "Bluetooth earbuds (HFP codec) and browser noise suppression cut off frequencies above ~3.5–4 kHz and apply "
+                "vocoder-like speech compression, which can trigger false FAKE alerts. For live mic testing, try your built-in "
+                "laptop/phone microphone, or compare with **Legacy FlowFake (4-Model Ensemble → Social Media / Phone)**."
+            )
 
         # Metrics Row
         m1, m2, m3, m4 = st.columns(4)
@@ -656,7 +893,7 @@ if audio_bytes is not None:
             st.markdown(f"""
             <div class="metric-pill">
                 <div class="metric-label">Clip Duration</div>
-                <div class="metric-val">{prep['duration']:.2f}s ({prep['num_chunks']} windows)</div>
+                <div class="metric-val">{prep['duration']:.2f}s ({scanned_window_count} windows)</div>
             </div>
             """, unsafe_allow_html=True)
         with m4:
@@ -667,9 +904,9 @@ if audio_bytes is not None:
             </div>
             """, unsafe_allow_html=True)
 
-        # Multi-Model Breakdown Cards
-        if "Ensemble" in detection_mode:
-            st.markdown("### 📊 Multi-Model Breakdown")
+        # Model / Seed Breakdown Cards
+        if len(model_scores) > 1:
+            st.markdown("### 📊 Model Consensus Breakdown")
             cols = st.columns(len(model_scores))
             for i, (m_label, s_val) in enumerate(model_scores.items()):
                 m_is_real = s_val >= decision_threshold
@@ -682,6 +919,23 @@ if audio_bytes is not None:
                         <div style="font-size: 0.8rem; color: #94a3b8; font-weight: 600;">{short_name}</div>
                         <div style="font-size: 1.1rem; font-weight: 700; color: {'#00e676' if m_is_real else '#ff1744'}; margin: 4px 0;">{badge} ({score_pct:.1f}%)</div>
                         <div style="font-size: 0.75rem; color: #64748b;">Real: {s_val*100:.1f}% | Fake: {(1.0-s_val)*100:.1f}%</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+        # Per-Window Timeline Breakdown (catches ending / spliced fakes visibly)
+        if len(timeline_windows) > 1:
+            st.markdown("### ⏱️ Timeline Window Scan (Start → Ending)")
+            w_cols = st.columns(min(len(timeline_windows), 6))
+            for idx, win in enumerate(timeline_windows):
+                w_prob = win["prob_real"]
+                w_is_real = w_prob >= decision_threshold
+                w_badge = "🟢 REAL" if w_is_real else "🔴 FAKE"
+                w_pct = w_prob * 100.0 if w_is_real else (1.0 - w_prob) * 100.0
+                with w_cols[idx % len(w_cols)]:
+                    st.markdown(f"""
+                    <div class="model-breakdown-card">
+                        <div style="font-size: 0.78rem; color: #94a3b8; font-weight: 600;">{win['start']:.1f}s – {win['end']:.1f}s</div>
+                        <div style="font-size: 1.0rem; font-weight: 700; color: {'#00e676' if w_is_real else '#ff1744'}; margin: 3px 0;">{w_badge} ({w_pct:.1f}%)</div>
                     </div>
                     """, unsafe_allow_html=True)
 
@@ -723,7 +977,7 @@ if audio_bytes is not None:
         if ENABLE_FORENSIC_REPORT:
             st.markdown("---")
             report_text = f"""================================================================================
-FLOWFAKE AUDIO FORENSIC INVESTIGATION REPORT
+CODECFLOWNET / FLOWFAKE AUDIO FORENSIC INVESTIGATION REPORT
 Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 ================================================================================
 
@@ -731,17 +985,17 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 --------------------------------------------------------------------------------
 File Name           : {audio_filename}
 File SHA-256 Hash   : {sha256_hash}
-Audio Duration      : {prep['duration']:.2f} seconds ({prep['num_chunks']} analysis windows scanned)
+Audio Duration      : {prep['duration']:.2f} seconds ({scanned_window_count} analysis windows scanned)
 Sampling Rate       : {prep['sr']} Hz (Normalized to 16,000 Hz Mono)
 File Size           : {len(audio_bytes)} bytes
 
 2. FORENSIC CLASSIFICATION:
 --------------------------------------------------------------------------------
 Detection Engine    : {active_engine_name}
-Audio Domain Context: {domain_mode if 'Ensemble' in detection_mode else 'Single Model'}
+Audio Domain Context: {domain_mode if 'Legacy FlowFake (4-Model' in detection_mode else 'Multi-Domain Codec-Invariant'}
 Arbitration Rationale: {domain_rationale}
 Sensitivity Setting : {sensitivity} (Threshold = {decision_threshold})
-Verdict             : {"REAL (Authentic Human Voice)" if is_real else "FAKE (AI Generated Deepfake)"}
+Verdict             : {verdict_label}
 Confidence Score    : {confidence:.2f}%
 Human Authenticity  : {human_prob:.2f}%
 Deepfake Likelihood : {synthetic_prob:.2f}%
@@ -749,12 +1003,10 @@ Deepfake Likelihood : {synthetic_prob:.2f}%
 3. TECHNICAL ACOUSTIC FINDINGS:
 --------------------------------------------------------------------------------
 Findings            : {analysis_text}
-Feature Transform   : 128-band Mel Spectrogram (N_FFT=512, Hop=80, Per-Window Normalized)
-Neural Architecture : Liquid Time-Constant (LTC) with 4th-Order Runge-Kutta (RK4)
 Inference Latency   : {t_infer*1000:.1f} ms
 
 ================================================================================
-END OF REPORT — FlowFake Acoustic Defense Intelligence
+END OF REPORT — CodecFlowNet Acoustic Defense Intelligence
 ================================================================================
 """
             st.markdown("### 📄 Forensic Investigation Report")

@@ -311,6 +311,28 @@ class CodecFlowNet(nn.Module):
         """Returns clip-level logit [B] (compatible with standard PyTorch training loops)."""
         return self.forward_with_details(waveform)["clip_logit"]
 
+    def predict_real_prob(self, waveform: torch.Tensor, partial_alpha: float = 0.25) -> torch.Tensor:
+        """
+        Compute calibrated Real probability blending clip-level logit with active-segment
+        worst-frame Real probability (ignores silent tail bins).
+        """
+        if waveform.dim() == 1:
+            waveform = waveform.unsqueeze(0)
+        out = self.forward_with_details(waveform)
+        clip_p = torch.sigmoid(out["clip_logit"])
+        seg_p = torch.sigmoid(out["segment_logits"])
+        n_bins = seg_p.size(1)
+        usable = (waveform.size(1) // n_bins) * n_bins
+        if usable > 0:
+            seg_rms = waveform[:, :usable].view(waveform.size(0), n_bins, -1).pow(2).mean(dim=2).sqrt()
+            active_mask = seg_rms >= (seg_rms.amax(dim=1, keepdim=True) * 0.05 + 1e-8)
+            masked_seg = torch.where(active_mask, seg_p, torch.ones_like(seg_p))
+            has_active = active_mask.any(dim=1)
+            min_seg_p = torch.where(has_active, masked_seg.min(dim=1).values, seg_p.min(dim=1).values)
+        else:
+            min_seg_p = seg_p.min(dim=1).values
+        return (1.0 - partial_alpha) * clip_p + partial_alpha * min_seg_p
+
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 

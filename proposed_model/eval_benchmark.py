@@ -21,6 +21,7 @@ from proposed_model.datasets import (
     AudioDeepfakeDataset,
     PartialSpoofEvalDataset,
     auto_discover_kaggle_roots,
+    auto_discover_modern_roots,
     get_dataset_entries,
 )
 from proposed_model.metrics import benchmark_latency, compute_all_metrics, model_disk_size_kb
@@ -44,10 +45,7 @@ def evaluate_model(
             wav = apply_stress_condition(wav, stress_condition, sample_rate=16000)
 
         if is_proposed:
-            out = model.forward_with_details(wav)
-            clip_p = torch.sigmoid(out["clip_logit"])
-            min_seg_p = torch.sigmoid(out["segment_logits"].min(dim=1).values)
-            prob = (1.0 - partial_alpha) * clip_p + partial_alpha * min_seg_p
+            prob = model.predict_real_prob(wav, partial_alpha=partial_alpha)
         else:
             logit = model(wav)
             prob = torch.sigmoid(logit)
@@ -86,6 +84,8 @@ def main():
     p.add_argument("--itw_root", type=str, default=None)
     p.add_argument("--itw_csv", type=str, default=None)
     p.add_argument("--mlaad_root", type=str, default=None)
+    p.add_argument("--modern_data_dir", type=str, default=None)
+    p.add_argument("--extra_roots", type=str, nargs="+", default=None)
     p.add_argument("--auto_kaggle", action="store_true", help="Auto-detect dataset paths under --kaggle_input_dir")
     p.add_argument("--kaggle_input_dir", type=str, default="/kaggle/input")
 
@@ -135,6 +135,12 @@ def main():
         "itw": args.itw_root,
         "mlaad": args.mlaad_root,
     }
+    if args.modern_data_dir:
+        dataset_roots.update(auto_discover_modern_roots(args.modern_data_dir))
+    if args.extra_roots:
+        for idx_er, er in enumerate(args.extra_roots):
+            er_name = os.path.basename(os.path.normpath(er)) or f"extra_{idx_er}"
+            dataset_roots[er_name] = er
 
     rows = []
     stress_list = ["clean", "aac_6khz", "mp3_4_5khz", "phone_narrow", "noise_15db", "noise_5db"] if args.run_stress_tests else ["clean"]

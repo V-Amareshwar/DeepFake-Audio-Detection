@@ -25,26 +25,108 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 
 
-def load_waveform_16k(path: str, target_sr: int = 16000, duration_s: float = 4.0, random_crop: bool = False) -> torch.Tensor:
-    """Load audio file -> mono -> 16 kHz -> fixed-length [L] float tensor (with soundfile fallback)."""
+def trim_and_compact_speech(
+    waveform: torch.Tensor,
+    target_sr: int = 16000,
+    max_pause_frames: int = 4,
+    keep_pause_frames: int = 2,
+    sil_ratio: float = 0.03,
+) -> torch.Tensor:
+    """
+    Trim dead leading/trailing digital silence and collapse overly long internal pauses
+    (> max_pause_frames * 20 ms) down to keep_pause_frames * 20 ms, preserving natural
+    phoneme boundaries while eliminating the 'silence/zero-padding = fake' shortcut.
+    """
+    frame_sz = int(0.02 * target_sr)  # 320 samples (20 ms) at 16 kHz
+    if len(waveform) < frame_sz * 6:
+        return waveform
+
+    n_frames = len(waveform) // frame_sz
+    frames = waveform[: n_frames * frame_sz].view(n_frames, frame_sz)
+    frame_rms = frames.pow(2).mean(dim=1).sqrt()
+    peak_rms = float(frame_rms.max().item())
+    if peak_rms <= 1e-7:
+        return waveform
+
+    thresh = peak_rms * sil_ratio
+    active_idx = torch.where(frame_rms >= thresh)[0]
+    if len(active_idx) == 0:
+        return waveform
+
+    first_f = max(0, int(active_idx[0].item()) - 2)
+    last_f = min(n_frames - 1, int(active_idx[-1].item()) + 2)
+
+    kept_chunks = []
+    sil_run = 0
+    for fi in range(first_f, last_f + 1):
+        is_active = bool(frame_rms[fi].item() >= thresh)
+        if is_active:
+            sil_run = 0
+            kept_chunks.append(frames[fi])
+        else:
+            sil_run += 1
+            if sil_run <= keep_pause_frames or (sil_run <= max_pause_frames and fi > first_f and fi < last_f):
+                kept_chunks.append(frames[fi])
+
+    tail_start = (last_f + 1) * frame_sz
+    tail = waveform[tail_start : min(len(waveform), tail_start + int(0.04 * target_sr))]
+    compacted = torch.cat(kept_chunks, dim=0) if kept_chunks else waveform
+    if len(tail) > 0 and last_f == n_frames - 1:
+        compacted = torch.cat([compacted, tail], dim=0)
+    return compacted if len(compacted) >= int(0.35 * target_sr) else waveform
+
+
+def repeat_pad_waveform(waveform: torch.Tensor, target_len: int, fade_samples: int = 160) -> torch.Tensor:
+    """Pad short waveforms by smooth wrap/repeat instead of trailing zeros."""
+    cur_len = waveform.shape[-1]
+    if cur_len >= target_len:
+        return waveform[:target_len]
+    if cur_len == 0 or float(waveform.abs().max().item()) <= 1e-8:
+        return torch.zeros(target_len, dtype=waveform.dtype, device=waveform.device)
+
+    fade = min(fade_samples, cur_len // 4)
+    chunks = [waveform]
+    rem = target_len - cur_len
+    while rem > 0:
+        piece = waveform[: min(cur_len, rem)].clone()
+        if fade > 0 and len(piece) > fade and len(chunks[-1]) > fade:
+            alpha = torch.linspace(0.0, 1.0, fade, dtype=waveform.dtype, device=waveform.device)
+            tail = chunks[-1][-fade:]
+            piece[:fade] = (1.0 - alpha) * tail + alpha * piece[:fade]
+        chunks.append(piece)
+        rem -= piece.shape[-1]
+    return torch.cat(chunks, dim=0)[:target_len]
+
+
+def load_waveform_16k(
+    path: str,
+    target_sr: int = 16000,
+    duration_s: float = 4.0,
+    random_crop: bool = False,
+    compact_silence: bool = True,
+) -> torch.Tensor:
+    """Load audio -> mono -> 16 kHz -> silence-compacted -> repeat-padded/cropped [L] float tensor."""
     try:
-        waveform, sr = torchaudio.load(path)
-    except Exception:
         import soundfile as sf
         data, sr = sf.read(path, dtype="float32")
         waveform = torch.from_numpy(data)
         if waveform.dim() == 2:
             waveform = waveform.t()
+    except Exception:
+        waveform, sr = torchaudio.load(path)
 
     if waveform.dim() == 2:
         waveform = waveform.mean(dim=0)
     if sr != target_sr:
         waveform = torchaudio.transforms.Resample(sr, target_sr)(waveform)
 
+    if compact_silence:
+        waveform = trim_and_compact_speech(waveform, target_sr=target_sr)
+
     target_len = int(target_sr * duration_s)
     cur_len = waveform.shape[-1]
     if cur_len < target_len:
-        waveform = torch.nn.functional.pad(waveform, (0, target_len - cur_len))
+        waveform = repeat_pad_waveform(waveform, target_len)
     elif cur_len > target_len:
         if random_crop:
             start = random.randint(0, cur_len - target_len)
@@ -200,17 +282,30 @@ def _collect_itw_entries(itw_root: str, split: str, csv_path: Optional[str] = No
     return list(zip(te_f, te_l))
 
 
+def auto_discover_modern_roots(modern_root: str = "/kaggle/working/modern_data") -> Dict[str, str]:
+    """Discover extra `{train,val}/{real,fake}` datasets prepared under modern_root."""
+    found: Dict[str, str] = {}
+    if not modern_root or not os.path.isdir(modern_root):
+        return found
+    for entry in sorted(os.listdir(modern_root)):
+        cand = os.path.join(modern_root, entry)
+        if os.path.isdir(os.path.join(cand, "train", "real")) and os.path.isdir(os.path.join(cand, "train", "fake")):
+            found[entry] = cand
+    return found
+
+
 def get_dataset_entries(name: str, root: str, split: str = "train", itw_csv: Optional[str] = None) -> List[Tuple[str, int]]:
-    name = name.lower()
-    if name == "asv19":
+    name_low = name.lower()
+    if name_low == "asv19":
         return _collect_asv19_entries(root, split)
-    if name == "for":
+    if name_low == "for":
         return _collect_for_entries(root, split)
-    if name == "mlaad":
+    if name_low == "mlaad":
         return _collect_mlaad_entries(root, split)
-    if name == "itw":
+    if name_low == "itw":
         return _collect_itw_entries(root, split, csv_path=itw_csv)
-    raise ValueError(f"Unknown dataset name: {name}")
+    # Generic `{train,val,test}/{real,fake}` folder dataset (e.g. indian_accent_suite, modern_tts_suite)
+    return _collect_mlaad_entries(root, split)
 
 
 class AudioDeepfakeDataset(Dataset):
@@ -258,10 +353,11 @@ def make_balanced_multi_domain_entries(
     roots: Dict[str, str],
     split: str = "train",
     per_dataset_cap: int = 12000,
+    min_dataset_samples: int = 0,
     itw_csv: Optional[str] = None,
     seed: int = 42,
 ) -> List[Tuple[str, int]]:
-    """Combine multiple datasets equally so no single synthesis family dominates."""
+    """Combine multiple datasets equally (and optionally oversample small modern sets) so no single synthesis family dominates."""
     rng = random.Random(seed)
     combined: List[Tuple[str, int]] = []
     for ds_name, ds_root in roots.items():
@@ -271,10 +367,19 @@ def make_balanced_multi_domain_entries(
         real = [e for e in entries if e[1] == 1]
         fake = [e for e in entries if e[1] == 0]
         half = min(per_dataset_cap // 2, len(real), len(fake))
+        if half == 0:
+            continue
         rng.shuffle(real)
         rng.shuffle(fake)
         picked = real[:half] + fake[:half]
-        print(f"  [Multi-Domain] {ds_name} ({split}): {half} real + {half} fake = {len(picked)}")
+        if min_dataset_samples > 0 and len(picked) < min_dataset_samples:
+            target_half = min_dataset_samples // 2
+            real_up = (real[:half] * ((target_half // half) + 1))[:target_half]
+            fake_up = (fake[:half] * ((target_half // half) + 1))[:target_half]
+            picked = real_up + fake_up
+            print(f"  [Multi-Domain] {ds_name} ({split}): {half}+{half} -> upsampled to {target_half} real + {target_half} fake = {len(picked)}")
+        else:
+            print(f"  [Multi-Domain] {ds_name} ({split}): {half} real + {half} fake = {len(picked)}")
         combined.extend(picked)
     rng.shuffle(combined)
     return combined
@@ -319,17 +424,36 @@ class PartialSpoofEvalDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         real_path, fake_path, splice_ratio, label = self.samples[idx]
-        w_real = load_waveform_16k(real_path, self.target_sr, self.duration_s, random_crop=False)
-        if fake_path is None:
-            return w_real, torch.tensor(label, dtype=torch.float32)
+        target_len = int(self.target_sr * self.duration_s)
 
-        w_fake = load_waveform_16k(fake_path, self.target_sr, self.duration_s, random_crop=False)
-        cut = int(w_real.size(-1) * splice_ratio)
-        # Smooth 10ms crossfade at splice boundary to avoid trivial click artifact
-        fade = min(160, cut, w_real.size(-1) - cut)
-        spliced = w_real.clone()
-        spliced[cut:] = w_fake[cut:]
+        def _load_unpadded(p: str) -> torch.Tensor:
+            try:
+                import soundfile as sf
+                data, sr = sf.read(p, dtype="float32")
+                w = torch.from_numpy(data)
+                if w.dim() == 2:
+                    w = w.t()
+            except Exception:
+                w, sr = torchaudio.load(p)
+            if w.dim() == 2:
+                w = w.mean(dim=0)
+            if sr != self.target_sr:
+                w = torchaudio.transforms.Resample(sr, self.target_sr)(w)
+            w = trim_and_compact_speech(w, target_sr=self.target_sr)
+            return w[:target_len].float()
+
+        w_real = _load_unpadded(real_path)
+        if fake_path is None:
+            return repeat_pad_waveform(w_real, target_len), torch.tensor(label, dtype=torch.float32)
+
+        w_fake = _load_unpadded(fake_path)
+        # Splice strictly inside the active audio region (avoids splicing into silent zero-padding on 2s clips)
+        active_len = min(w_real.size(-1), w_fake.size(-1))
+        cut = max(1, int(active_len * splice_ratio))
+        fade = min(160, cut, active_len - cut)
+        spliced = w_real[:active_len].clone()
+        spliced[cut:] = w_fake[:active_len][cut:]
         if fade > 0:
             alpha = torch.linspace(0.0, 1.0, fade)
             spliced[cut - fade : cut] = (1.0 - alpha) * w_real[cut - fade : cut] + alpha * w_fake[cut - fade : cut]
-        return spliced, torch.tensor(label, dtype=torch.float32)
+        return repeat_pad_waveform(spliced, target_len), torch.tensor(label, dtype=torch.float32)

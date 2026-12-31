@@ -32,6 +32,7 @@ from proposed_model.augmentations import CodecChannelAugment
 from proposed_model.datasets import (
     AudioDeepfakeDataset,
     auto_discover_kaggle_roots,
+    auto_discover_modern_roots,
     get_dataset_entries,
     make_balanced_multi_domain_entries,
 )
@@ -134,11 +135,7 @@ def evaluate_loader(model: CodecFlowNet, loader: DataLoader, device: torch.devic
     y_true, y_prob = [], []
     for wav, lbl in tqdm(loader, desc="Eval", leave=False):
         wav = wav.to(device, non_blocking=True)
-        out = model.forward_with_details(wav)
-        clip_p = torch.sigmoid(out["clip_logit"])
-        # Blend with worst segment real probability to catch ending deepfakes
-        min_seg_p = torch.sigmoid(out["segment_logits"].min(dim=1).values)
-        combined_p = (1.0 - partial_alpha) * clip_p + partial_alpha * min_seg_p
+        combined_p = model.predict_real_prob(wav, partial_alpha=partial_alpha)
         y_true.extend(lbl.numpy().tolist())
         y_prob.extend(combined_p.cpu().numpy().tolist())
     return compute_all_metrics(np.array(y_true), np.array(y_prob), threshold=0.5)
@@ -163,11 +160,33 @@ def train_one_seed(args, seed: int):
         "itw": args.itw_root,
         "mlaad": args.mlaad_root,
     }
+    if args.modern_data_dir:
+        modern_found = auto_discover_modern_roots(args.modern_data_dir)
+        roots.update(modern_found)
+        print(f"[Auto-Modern Roots] {modern_found}")
+    if args.extra_roots:
+        for idx_er, er in enumerate(args.extra_roots):
+            er_name = os.path.basename(os.path.normpath(er)) or f"extra_{idx_er}"
+            roots[er_name] = er
 
     if args.train_dataset == "multi":
         selected_roots = {k: v for k, v in roots.items() if v}
-        train_entries = make_balanced_multi_domain_entries(selected_roots, "train", args.per_dataset_cap, args.itw_csv, seed)
-        val_entries = make_balanced_multi_domain_entries(selected_roots, "val", max(args.per_dataset_cap // 4, 2000), args.itw_csv, seed)
+        train_entries = make_balanced_multi_domain_entries(
+            selected_roots,
+            "train",
+            args.per_dataset_cap,
+            min_dataset_samples=args.min_dataset_samples,
+            itw_csv=args.itw_csv,
+            seed=seed,
+        )
+        val_entries = make_balanced_multi_domain_entries(
+            selected_roots,
+            "val",
+            max(args.per_dataset_cap // 4, 2000),
+            min_dataset_samples=0,
+            itw_csv=args.itw_csv,
+            seed=seed,
+        )
     else:
         ds_root = roots[args.train_dataset]
         if not ds_root:
@@ -198,6 +217,10 @@ def train_one_seed(args, seed: int):
         use_instancenorm=not args.no_instancenorm,
         use_attention=not args.no_attention,
     ).to(device)
+    if args.resume_ckpt and os.path.exists(args.resume_ckpt):
+        r_ckpt = torch.load(args.resume_ckpt, map_location=device)
+        model.load_state_dict(r_ckpt["model_state_dict"])
+        print(f"[Warm-Start] Loaded weights from {args.resume_ckpt}")
 
     augmenter = CodecChannelAugment().to(device)
     if args.no_augment:
@@ -317,10 +340,13 @@ def parse_args():
     p.add_argument("--itw_root", type=str, default=None)
     p.add_argument("--itw_csv", type=str, default=None)
     p.add_argument("--mlaad_root", type=str, default=None)
+    p.add_argument("--modern_data_dir", type=str, default=None, help="Directory holding extra {train,val}/{real,fake} subdatasets")
+    p.add_argument("--extra_roots", type=str, nargs="+", default=None, help="Explicit extra {train,val}/{real,fake} roots")
     p.add_argument("--auto_kaggle", action="store_true", help="Auto-detect dataset paths under --kaggle_input_dir")
     p.add_argument("--kaggle_input_dir", type=str, default="/kaggle/input")
     p.add_argument("--save_dir", type=str, default="checkpoints_proposed")
     p.add_argument("--run_name", type=str, default="codecflow_default")
+    p.add_argument("--resume_ckpt", type=str, default=None, help="Optional checkpoint path to warm-start from")
 
     p.add_argument("--duration_s", type=float, default=4.0)
     p.add_argument("--batch_size", type=int, default=64)
@@ -329,6 +355,7 @@ def parse_args():
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--seeds", type=int, nargs="+", default=[42])
     p.add_argument("--per_dataset_cap", type=int, default=12000)
+    p.add_argument("--min_dataset_samples", type=int, default=4000, help="Upsample smaller modern domains in multi-domain mix")
     p.add_argument("--max_train_samples", type=int, default=None)
     p.add_argument("--max_val_samples", type=int, default=4000)
 

@@ -106,10 +106,10 @@ class CodecChannelAugment(nn.Module):
     def __init__(
         self,
         sample_rate: int = 16000,
-        p_bandlimit: float = 0.5,
-        p_noise: float = 0.4,
-        p_quant: float = 0.3,
-        p_gain: float = 0.5,
+        p_bandlimit: float = 0.40,
+        p_noise: float = 0.35,
+        p_quant: float = 0.25,
+        p_gain: float = 0.50,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -146,7 +146,7 @@ class CodecChannelAugment(nn.Module):
 
         # 3. Random background noise
         if random.random() < self.p_noise:
-            snr = random.uniform(8.0, 25.0)
+            snr = random.uniform(10.0, 28.0)
             x = add_snr_noise(x, snr_db=snr)
 
         # 4. Random bitrate quantization
